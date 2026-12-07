@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 import pytest
 from qiskit.circuit import Measure, Parameter
 from qiskit.circuit.library import CZGate, RZZGate
-from qiskit.transpiler import InstructionProperties, Target
+from qiskit.transpiler import CouplingMap, InstructionProperties, Target
 from qiskit_ibm_runtime.models import BackendProperties
 
 from htq_hw import target as T
@@ -29,11 +29,16 @@ class Device:
     """FakeNighthawk's coupling map with uniform calibration (rzz/cz 0.3%,
     readout 1%, T2 200 us) except where ``t2_us`` / ``edge_error`` say."""
 
-    def __init__(self, t2_us=None, edge_error=None, readout=None):
-        nh = T.resolve_backend("fake:nighthawk", fractional=True)
-        self.coupling_map, self.num_qubits, self.name = nh.coupling_map, nh.num_qubits, "packet_test"
+    def __init__(self, t2_us=None, edge_error=None, readout=None, graph=None):
+        if graph is None:
+            nh = T.resolve_backend("fake:nighthawk", fractional=True)
+            self.coupling_map, self.num_qubits = nh.coupling_map, nh.num_qubits
+        else:
+            self.coupling_map = CouplingMap([(u, v) for u in range(graph.n) for v in graph.adj[u]])
+            self.num_qubits = graph.n
+        self.name = "packet_test"
         t2_us, edge_error, readout = t2_us or {}, edge_error or {}, readout or {}
-        pairs = {tuple(sorted(e)) for e in nh.coupling_map.get_edges()}
+        pairs = {tuple(sorted(e)) for e in self.coupling_map.get_edges()}
         err = lambda e: edge_error.get(tuple(sorted(e)), 0.003)
         t = Target(num_qubits=self.num_qubits)
         directed = [(u, v) for u, v in pairs] + [(v, u) for u, v in pairs]
@@ -97,6 +102,65 @@ def test_cost_weighted_matching_takes_the_better_pendant():
     assert T._pendant_matching(g, cyc, extra_for=0, cost=cost) is None     # 0 would need 4 and 5 and 3 needs 4
     unweighted, _ = T._pendant_matching(g, cyc)
     assert set(unweighted.values()) == {4, 5, 6, 7}
+
+
+def _pendant_example(**calibration):
+    # A fixed four-site cycle. Site 0 has both a link and the ancilla;
+    # site 1 can choose between link qubits 5 and 9.
+    g = T.Graph(10, [(0, 1), (1, 2), (2, 3), (3, 0),
+                     (0, 4), (0, 8), (1, 5), (1, 9), (2, 6), (3, 7)])
+    return g, Device(graph=g, **calibration)
+
+
+@pytest.mark.parametrize("calibration,floor", [
+    ({"t2_us": {5: 49, 9: 51}, "readout": {5: 0.001, 9: 0.04}}, {"min_t2_us": 50}),
+    ({"t2_us": {5: 300, 9: 100}, "readout": {5: 0.04, 9: 0.02}}, {"max_readout_error": 0.03}),
+    ({"t2_us": {5: 1000, 9: 50}, "edge_error": {(1, 5): 0.006, (1, 9): 0.004}},
+     {"max_2q_error": 0.01}),
+])
+def test_matching_keeps_a_feasible_link_despite_its_higher_cost(calibration, floor):
+    g, be = _pendant_example(**calibration)
+    cyc, props = [0, 1, 2, 3], be.properties()
+    plain = T.packet_pendant_cost(T.PacketPolicy((0, 2)), be, props, 4, 0, "rzz")(cyc, 0)
+    assert T._pendant_matching(g, cyc, extra_for=0, cost=plain)[0][1] == 5
+
+    policy = T.PacketPolicy((0, 2), **floor)
+    cost = T.packet_pendant_cost(policy, be, props, 4, 0, "rzz")(cyc, 0)
+    pend, anc = T._pendant_matching(g, cyc, extra_for=0, cost=cost)
+    assert pend[1] == 9
+    emb = T._ladder_embedding(cyc, pend, anc, 0, 4, 0, {})
+    emb.validate(g)
+    assert T._packet_rank([(0.0, 0, emb)], be, props, policy, "rzz")[0][2] is emb
+
+
+def test_matching_distinguishes_the_ancilla_floor_from_an_outside_link():
+    g, be = _pendant_example(t2_us={4: 51, 8: 49}, readout={4: 0.04, 8: 0.001})
+    cyc, props = [0, 1, 2, 3], be.properties()
+    plain = T.packet_pendant_cost(T.PacketPolicy((0, 2)), be, props, 4, 0, "rzz")(cyc, 0)
+    assert T._pendant_matching(g, cyc, extra_for=0, cost=plain)[1] == 8
+
+    policy = T.PacketPolicy((0, 2), min_t2_us=50)
+    cost = T.packet_pendant_cost(policy, be, props, 4, 0, "rzz")(cyc, 0)
+    pend, anc = T._pendant_matching(g, cyc, extra_for=0, cost=cost)
+    assert anc == 4 and pend[0] == 8  # link 3 is outside the protected packet
+    emb = T._ladder_embedding(cyc, pend, anc, 0, 4, 0, {})
+    emb.validate(g)
+    assert T.packet_quality(emb, be, props, policy, "rzz")["min_t2_us"] >= 50
+
+
+def test_matching_enforces_core_t2_even_outside_the_packet():
+    g, be = _pendant_example(t2_us={5: 99, 9: 101}, readout={5: 0.001, 9: 0.04})
+    cyc, props = [0, 1, 2, 3], be.properties()
+    policy = T.PacketPolicy((2, 3), min_t2_us=50)
+    plain = T.packet_pendant_cost(policy, be, props, 4, 0, "rzz")(cyc, 0)
+    assert T._pendant_matching(g, cyc, extra_for=0, cost=plain)[0][1] == 5
+
+    cost = T.packet_pendant_cost(policy, be, props, 4, 0, "rzz", min_core_t2_us=100)(cyc, 0)
+    pend, anc = T._pendant_matching(g, cyc, extra_for=0, cost=cost)
+    assert pend[1] == 9
+    emb = T._ladder_embedding(cyc, pend, anc, 0, 4, 0, {})
+    emb.validate(g)
+    assert T.core_t2_us(props, emb.layout, 4, 0)["min"] >= 100
 
 
 def test_default_chooser_is_unchanged_without_a_policy():

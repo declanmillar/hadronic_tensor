@@ -458,7 +458,9 @@ def cmd_submit(args):
                          twirl_per_job=getattr(args, "twirl_per_job", 1))
     except CP.BudgetError as e:
         raise SystemExit(f"budget guard: {e}")
-    expected_jobs = len(jobs) * (args.pre_twirl if args.pre_twirl > 1 else 1)
+    per_job = getattr(args, "twirl_per_job", 1)
+    jobs_per_group = (args.pre_twirl + per_job - 1) // per_job if args.pre_twirl > 1 else 1
+    expected_jobs = len(jobs) * jobs_per_group
     if len(recs) < expected_jobs:
         raise SystemExit(
             f"submission stopped early: {len(recs)} of {expected_jobs} job(s) kept; "
@@ -488,7 +490,10 @@ def cmd_gauss_check(args):
         raise SystemExit(f"{args.bits}: {e}")
     g, err = LC.gauss_profile(arr, lat)
     center = args.center if args.center is not None else CENTER
-    res = LC.check(g, err, range(lo, hi + 1), center=center, min_ratio=args.min_ratio)
+    try:
+        res = LC.check(g, err, range(lo, hi + 1), center=center, min_ratio=args.min_ratio)
+    except ValueError as e:
+        raise SystemExit(f"invalid Gauss-check configuration: {e}") from e
     print(LC.format_report(name, res, layout, lat))
     if args.record:
         LC.write_record(args.record, {"kind": "gauss-check", "bits": args.bits, "pub": name, "ns": args.ns,

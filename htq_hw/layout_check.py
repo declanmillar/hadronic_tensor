@@ -47,6 +47,11 @@ def check(g: np.ndarray, err: np.ndarray, sites, center: int = CENTER,
           min_ratio: float = MIN_RATIO) -> dict:
     """-> {'status', 'far_median', 'sites': [{site, G, err, ratio, ok}], 'failing'}."""
     ns = len(g)
+    sites = list(sites)
+    if not sites:
+        raise ValueError("packet sites must contain at least one site")
+    if any(not isinstance(n, (int, np.integer)) or not 0 <= n < ns for n in sites):
+        raise ValueError(f"packet sites must be integers in 0..{ns - 1}")
     ref = float(np.median(g[far_sites(ns, center)]))
     rows, failing = [], []
     for n in sites:

@@ -42,6 +42,12 @@ def test_far_sites_wrap_around_the_ring():
     assert LC.far_sites(NS, 2)[0] == 10 and 44 in LC.far_sites(NS, 2) and 45 not in LC.far_sites(NS, 2)
 
 
+@pytest.mark.parametrize("sites", [[], range(28, 21), [-1], [NS], [20, NS], [20.5]])
+def test_check_rejects_invalid_site_selection_instead_of_passing(sites):
+    with pytest.raises(ValueError, match="packet sites"):
+        LC.check(np.ones(NS), np.zeros(NS), sites)
+
+
 def test_cli_finds_the_reference_and_exits_nonzero_on_failure(tmp_path, capsys):
     lat, rng = Lattice(NS), np.random.default_rng(2)
     good = _gauss_state_bits(lat, 2000, rng, flip={n: 0.2 for n in range(NS)})
@@ -60,3 +66,15 @@ def test_cli_finds_the_reference_and_exits_nonzero_on_failure(tmp_path, capsys):
                         **{other: good})
     with pytest.raises(SystemExit, match="no j0_t0.0_Z pub"):
         main(["gauss-check", str(tmp_path / "none.npz")])
+
+
+@pytest.mark.parametrize("sites", ["28-20", "20-50"])
+def test_cli_invalid_sites_never_write_a_pass_record(tmp_path, capsys, sites):
+    bits = _gauss_state_bits(Lattice(NS), 100, np.random.default_rng(3))
+    ref = "prod-bridge.prod_k1.26_s0.75_ns50:" + pub_name("j0", 0.0, False, "Z")
+    path, record = tmp_path / "good.npz", tmp_path / "gate.json"
+    np.savez_compressed(path, pub_names=np.array([ref]), **{ref: bits})
+    with pytest.raises(SystemExit, match="invalid Gauss-check configuration: packet sites"):
+        main(["gauss-check", str(path), "--sites", sites, "--record", str(record)])
+    assert "PASS" not in capsys.readouterr().out
+    assert not record.exists()

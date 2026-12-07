@@ -132,3 +132,95 @@ def test_cli_refuses_twirl_per_job_without_enough_instances(capsys):
                  ["--pre-twirl", "4", "--twirl-per-job", "0", "audit"]):
         with pytest.raises(SystemExit, match="twirl-per-job"):
             main(argv)
+
+
+class _ResultJob:
+    """Recorded per-pub arrays, without contacting Runtime or simulating gates."""
+    def __init__(self, arrays):
+        self.arrays = arrays
+
+    def result(self):
+        from types import SimpleNamespace
+
+        class Bits:
+            def __init__(self, array):
+                self.array = array
+
+            def to_bool_array(self, order="little"):
+                return self.array.astype(bool)
+
+        return [SimpleNamespace(data=SimpleNamespace(c=Bits(a))) for a in self.arrays]
+
+
+def _sixteen_draw_results():
+    """15,000 shots do not divide evenly over the proposed 16 draws."""
+    counts = CP.split_shots(15000, 16)
+    items = []
+    for start in (0, 8):
+        instances = list(range(start, start + 8))
+        names = [f"p#{i}" for i in instances]
+        meta = {"job_id": f"j{start}", "backend": "recorded", "n_logical": 3,
+                "pub_names": names, "pubs": {},
+                "shots": {n: counts[i] for n, i in zip(names, instances)},
+                "twirl": {"instances": 16, "instance": start, "instance_list": instances,
+                          "group": "j0", "of": ["p"]}}
+        arrays = [np.full((counts[i], 3), i % 2, dtype=np.uint8) for i in instances]
+        items.append((_ResultJob(arrays), meta))
+    return items, counts
+
+
+def test_fetch_preserves_unequal_shots_for_sixteen_packed_draws(tmp_path):
+    items, counts = _sixteen_draw_results()
+    path = CP.fetch(*items[0], str(tmp_path), group=items)
+    with np.load(path) as z:
+        assert z["p"].shape == (15000, 3)
+        assert json.loads(str(z["twirl_counts"])) == {"p": counts}
+        assert np.array_equal(z["p"], np.concatenate([a for j, _ in items for a in j.arrays]))
+
+
+@pytest.mark.parametrize("fault,match", [
+    ("missing_result", "returned 7 pubs, expected 8"),
+    ("extra_result", "returned 9 pubs, expected 8"),
+    ("short_shots", "shots 100, expected 937"),
+    ("missing_instance", "returned instances"),
+    ("duplicate_instance", "returned instances"),
+    ("wrong_instance", "returned instances"),
+    ("missing_base", "q: returned instances \\[\\]"),
+])
+def test_fetch_refuses_incomplete_packed_results_but_saves_available_bits(tmp_path, fault, match):
+    items, _ = _sixteen_draw_results()
+    job, meta = items[-1]
+    if fault == "missing_result":
+        job.arrays.pop()
+    elif fault == "extra_result":
+        job.arrays.append(np.ones((12, 3), dtype=np.uint8))
+    elif fault == "short_shots":
+        job.arrays[-1] = job.arrays[-1][:100]
+    elif fault == "missing_instance":
+        meta["pub_names"].pop()
+        job.arrays.pop()
+    elif fault == "duplicate_instance":
+        meta["pub_names"][-1] = "p#14"
+    elif fault == "wrong_instance":
+        meta["pub_names"][-1] = "p#16"
+    elif fault == "missing_base":
+        for _, m in items:
+            m["twirl"]["of"].append("q")
+    with pytest.raises(ValueError, match=match):
+        CP.fetch(*items[0], str(tmp_path), group=items)
+    with np.load(tmp_path / "htq_bits_j0.npz") as z:
+        assert "p" in z and len(z["p"]) > 0
+        if fault == "extra_result":
+            assert np.array_equal(z["__unexpected_pub_8"], job.arrays[-1])
+        if fault == "duplicate_instance":
+            assert np.array_equal(z["__duplicate_pub_7"], job.arrays[-1])
+
+
+def test_untwirled_fetch_also_checks_requested_shots(tmp_path):
+    job = _ResultJob([np.zeros((7, 3), dtype=np.uint8)])
+    meta = {"job_id": "j0", "backend": "recorded", "n_logical": 3, "pub_names": ["p"],
+            "pubs": {}, "shots": {"p": 10}}
+    with pytest.raises(ValueError, match="shots 7, expected 10"):
+        CP.fetch(job, meta, str(tmp_path))
+    with np.load(tmp_path / "htq_bits_j0.npz") as z:
+        assert z["p"].shape == (7, 3)

@@ -1030,10 +1030,16 @@ def _pub_arrays(job, meta: dict) -> tuple[dict, list]:
     if isinstance(job, str):
         from qiskit_ibm_runtime import QiskitRuntimeService
         job = QiskitRuntimeService().job(job)
-    res = job.result()
+    res = list(job.result())
     n_logical = int(meta["n_logical"])
     out, problems = {}, []
-    for name, pub in zip(meta["pub_names"], res):
+    names = meta["pub_names"]
+    if len(res) != len(names):
+        problems.append(("job", f"returned {len(res)} pubs, expected {len(names)}"))
+    for i, pub in enumerate(res):
+        # Keep surplus results too, under an explicitly unmatched name: the
+        # count error will fail fetch after the available data are written.
+        name = names[i] if i < len(names) else f"__unexpected_pub_{i}"
         d = pub.data
         if hasattr(d, "c"):
             ba = d.c
@@ -1044,6 +1050,9 @@ def _pub_arrays(job, meta: dict) -> tuple[dict, list]:
                 continue
             ba = d[keys[0]]
         arr = ba.to_bool_array(order="little").astype(np.uint8)
+        expected_shots = meta.get("shots", {}).get(name)
+        if expected_shots is not None and len(arr) != int(expected_shots):
+            problems.append((name, f"shots {len(arr)}, expected {expected_shots}"))
         # the gauss-midcircuit family carries syndrome clbits ABOVE the logical
         # register, so the width is n_logical only for the ordinary families
         want = int(meta["pubs"].get(name, {}).get("n_clbits", n_logical))
@@ -1052,7 +1061,11 @@ def _pub_arrays(job, meta: dict) -> tuple[dict, list]:
         cmap = meta["pubs"].get(name, {}).get("clbit_to_logical")
         if cmap is not None and list(cmap) != list(range(n_logical)):
             problems.append((name, "clbit_to_logical is not the identity"))
-        out[name] = arr                          # keep it either way
+        if name in out:
+            problems.append((name, "duplicate pub name in metadata"))
+            out[f"__duplicate_pub_{i}"] = arr
+        else:
+            out[name] = arr                      # keep it either way
     return out, problems
 
 
@@ -1103,6 +1116,20 @@ def fetch(job, meta: dict, out_dir: str = "data/hw", log=None, group=None, meta_
         for name, arr in arrs.items():
             base, idx = split_twirl_name(name) if tw else (name, None)
             parts.setdefault(base, []).append((-1 if idx is None else idx, arr))
+    if tw:
+        expected_bases = set()
+        for _, m in group:
+            # Older records may not have `of`; their pub names still specify
+            # the complete expected set of base pubs.
+            expected_bases.update(m["twirl"].get("of", [split_twirl_name(n)[0]
+                                                       for n in m["pub_names"]]))
+        for base in sorted(expected_bases | set(parts)):
+            indices = sorted(i for i, _ in parts.get(base, []))
+            if base not in expected_bases:
+                problems.append((base, "unexpected pub in twirl group"))
+            elif indices != list(range(tw["instances"])):
+                problems.append((base, f"returned instances {indices}, expected "
+                                       f"{list(range(tw['instances']))}"))
     out, counts = {}, {}
     for base, items in parts.items():
         items = sorted(items, key=lambda x: x[0])       # instance order, packed or not

@@ -584,8 +584,11 @@ def _pendant_matching(g: Graph, cycle: list[int], extra_for=None, cost=None):
     ``cost(v, w, extra)`` (optional) makes it a minimum-cost perfect matching:
     the pendant (link qubit, or ancilla when ``extra``) w of vertex v is then
     chosen by calibration rather than by whatever the matching finds first
-    (``PacketPolicy``).  Returns (pendant dict, ancilla or list of ancillas)
-    or None if not perfect."""
+    (``PacketPolicy``).  A cost can also return ``(value, passes_floors)``:
+    choose a perfect matching that passes every floor when one exists;
+    otherwise retain the unconstrained matching for subsequent floor-failure
+    diagnostics.  Returns (pendant dict, ancilla or list of ancillas) or None
+    if not perfect."""
     import scipy.sparse as sp
     from scipy.sparse.csgraph import maximum_bipartite_matching
 
@@ -605,10 +608,19 @@ def _pendant_matching(g: Graph, cycle: list[int], extra_for=None, cost=None):
         from scipy.optimize import linear_sum_assignment
         forbidden, worst = 1e12, 1e9            # non-edges; uncalibrated (inf) pendants
         m = np.full((len(rows), len(cols)), forbidden)
+        allowed = np.ones(m.shape, dtype=bool)
         for i, j in data:
-            c = float(cost(rows[i], cols[j], i >= len(cycle)))
+            c = cost(rows[i], cols[j], i >= len(cycle))
+            if isinstance(c, tuple):
+                c, allowed[i, j] = c
+            c = float(c)
             m[i, j] = min(c, worst) if np.isfinite(c) else worst
-        r, cj = linear_sum_assignment(m)
+        constrained = np.where(allowed, m, forbidden)
+        r, cj = linear_sum_assignment(constrained)
+        if np.any(constrained[r, cj] >= forbidden):
+            # Keeping a failing candidate lets _core_t2_floor / _packet_rank
+            # explain the failure rather than reporting a topology problem.
+            r, cj = linear_sum_assignment(m)
         match = np.full(len(rows), -1)
         ok = m[r, cj] < forbidden
         match[r[ok]] = cj[ok]
@@ -1479,15 +1491,21 @@ def _wire_cost(props, q, tau_us):
     return ro + tau_us / t2
 
 
-def packet_pendant_cost(policy: PacketPolicy, be, props, ns: int, center: int, basis=None):
+def packet_pendant_cost(policy: PacketPolicy, be, props, ns: int, center: int, basis=None,
+                        min_core_t2_us=None):
     """-> packet_cost(cyc, k) for grid_ladder: the pendant cost function of
-    the placement with site ``center`` on cyc[k] (site n on cyc[k + n - center])."""
+    the placement with site ``center`` on cyc[k] (site n on cyc[k + n - center]).
+    Return the heuristic cost and whether this assignment passes its packet
+    and core floors, so a cheap failing pendant cannot hide a feasible one."""
     lo, hi = policy.sites
-    wcache, ecache = {}, {}
+    core_floor = _duration_cut(min_core_t2_us, "min_core_t2_us")
+    wcache, ecache, tcache, rcache = {}, {}, {}, {}
 
     def wire(q):
         if q not in wcache:
             wcache[q] = _wire_cost(props, q, policy.tau_us)
+            tcache[q] = _t2_us(props, q)
+            rcache[q] = _readout_error(props, q)
         return wcache[q]
 
     def edge(u, v):
@@ -1499,10 +1517,24 @@ def packet_pendant_cost(policy: PacketPolicy, be, props, ns: int, center: int, b
     def for_placement(cyc, k):
         # site n's pendant is link n-1: sites LO+1..HI carry the packet links
         inside = {cyc[(k + n - center) % ns] for n in range(lo + 1, hi + 1)}
+        core_links = {cyc[k], cyc[(k + 1) % ns]}
 
         def cost(v, w, extra):
-            c = wire(w) + policy.edge_uses * edge(v, w)
-            return c if (extra or v in inside) else policy.outside_weight * c
+            c, e = wire(w), edge(v, w)
+            in_packet = extra or v in inside
+            floor = policy.min_t2_us if in_packet else None
+            if core_floor is not None and (extra or v in core_links):
+                floor = max(floor or 0.0, core_floor)
+            t2, ro = tcache[w], rcache[w]
+            allowed = floor is None or (t2 is not None and np.isfinite(t2) and t2 >= floor)
+            if in_packet and policy.max_readout_error is not None:
+                allowed &= _valid_error(ro) and ro <= policy.max_readout_error
+            # The ancilla is always a packet wire, but its coupler is in the
+            # packet only when the insertion site is also in LO..HI.
+            if in_packet and (not extra or lo <= center <= hi) and policy.max_2q_error is not None:
+                allowed &= np.isfinite(e) and e <= policy.max_2q_error
+            c += policy.edge_uses * e
+            return (c if in_packet else policy.outside_weight * c), bool(allowed)
         return cost
     return for_placement
 
@@ -1620,7 +1652,8 @@ def choose_embedding(be, ns: int, center: int = CENTER, mode: str = "auto",
         if props is None:
             raise EmbeddingError("the packet policy (--packet) requires backend properties, but none are available")
         packet.wires(ns)
-        pcost = packet_pendant_cost(packet, be, props, ns, center, basis)
+        pcost = packet_pendant_cost(packet, be, props, ns, center, basis,
+                                    min_core_t2_us=min_core_t2_us)
     if mode in ("auto", "ladder"):
         if grid:
             cands = grid_ladder(g, ns, center, coords=grid, gauss_sites=gauss_sites, packet_cost=pcost)
